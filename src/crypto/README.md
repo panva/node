@@ -215,10 +215,11 @@ the existing accepted curve-name aliases.
 
 #### `KeyObjectData`
 
-`KeyObjectData` is an internal thread-safe structure used to wrap either
-an `EVPKeyPointer` (for Public or Private keys) or a `ByteSource` containing
-a Secret key. It is the shared backing representation used by `KeyObject`,
-`CryptoKey`, and native crypto jobs that operate on key material.
+`KeyObjectData` is the thread-safe backing representation used by `KeyObject`,
+`CryptoKey`, and native crypto jobs. It holds a `ByteSource` for a secret key
+or an `EVPKeyPointer` for a public or private key. A hybrid KEM key holds two
+component keys and its algorithm descriptor. The private key also holds the
+seed used to derive both components.
 
 #### `KeyObjectHandle`
 
@@ -244,14 +245,12 @@ cache.
 
 A `CryptoKey` is the Web Crypto API key type. In the Node.js implementation,
 public `CryptoKey` instances are backed by a native `NativeCryptoKey`, not by
-a `KeyObject`. `NativeCryptoKey` stores the same primary `KeyObjectData`
+a `KeyObject`. `NativeCryptoKey` stores the same `KeyObjectData`
 representation as `KeyObject`, plus the Web Crypto internal slots
 (`[[extractable]]`, `[[algorithm]]`, and `[[usages]]`). Normal construction
 primes a private JavaScript slot cache from the constructor arguments.
 Partially initialized transferred keys populate that cache from the native
-slots on first access. For Hybrid KEM `CryptoKey` instances only,
-`NativeCryptoKey` may also store a secondary `KeyObjectData` and `seed_data`
-used to reconstruct the hybrid key material.
+slots on first access.
 
 ### X.509 certificates
 

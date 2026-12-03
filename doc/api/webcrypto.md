@@ -601,6 +601,8 @@ and [`subtle.exportKey()`][].
   `'MLKEM768-X25519'`[^modern-algos], and
   `'MLKEM1024-P384'`[^modern-algos]** can be imported and exported using
   `'jwk'`, `'raw-public'`[^modern-algos], and `'raw-seed'`[^modern-algos].
+  These encodings are also supported by the corresponding
+  [`node:crypto` key types](crypto.md#asymmetric-key-types).
 * **`'RSA-OAEP'`, `'RSA-PSS'`, and `'RSASSA-PKCS1-v1_5'`** can be imported
   and exported using `'spki'`, `'pkcs8'`, and `'jwk'`.
 

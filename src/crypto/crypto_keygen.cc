@@ -42,30 +42,48 @@ Maybe<void> NamedKeyPairGenTraits::AdditionalConfig(
     NamedKeyPairGenConfig* params) {
   CHECK(args[*offset]->IsString());
   Utf8Value name(args.GetIsolate(), args[*offset]);
-  const auto* algorithm = ncrypto::KeyAlgorithm::FromName(*name);
-  // Traditional key generation accepts lowercase key types; Web Crypto passes
-  // normalized algorithm names and checks availability during normalization.
-  if (algorithm == nullptr || (!algorithm->isOkp() && !algorithm->isPqc()) ||
-      (mode != kCryptoJobWebCrypto &&
-       (std::string_view(*name, name.length()) != algorithm->keyTypeName() ||
-        !algorithm->isAvailable()))) {
-    THROW_ERR_INVALID_ARG_VALUE(
-        Environment::GetCurrent(args),
-        "The argument 'type' must be a supported key type. Received '%s'",
-        *name);
-    return Nothing<void>();
+  const std::string_view type(*name, name.length());
+  if (const auto* hybrid = ncrypto::HybridKEM::FromName(type)) {
+    if ((mode == kCryptoJobWebCrypto || type == hybrid->keyTypeName()) &&
+        !IsFipsEnabled() && hybrid->isAvailable()) {
+      params->params.hybrid = hybrid;
+      *offset += 1;
+      return JustVoid();
+    }
+  } else {
+    const auto* algorithm = ncrypto::KeyAlgorithm::FromName(*name);
+    // Traditional key generation accepts lowercase key types; Web Crypto
+    // passes normalized names and checks availability during normalization.
+    if (algorithm != nullptr && (algorithm->isOkp() || algorithm->isPqc()) &&
+        (mode == kCryptoJobWebCrypto ||
+         (type == algorithm->keyTypeName() && algorithm->isAvailable()))) {
+      params->params.algorithm = algorithm;
+      *offset += 1;
+      return JustVoid();
+    }
   }
-  params->params.algorithm = algorithm;
 
-  *offset += 1;
-
-  return JustVoid();
+  THROW_ERR_INVALID_ARG_VALUE(
+      Environment::GetCurrent(args),
+      "The argument 'type' must be a supported key type. Received '%s'",
+      *name);
+  return Nothing<void>();
 }
 
 EVPKeyCtxPointer NamedKeyPairGenTraits::Setup(NamedKeyPairGenConfig* params) {
   auto ctx = EVPKeyCtxPointer::NewFromAlgorithm(*params->params.algorithm);
   if (!ctx || !ctx.initForKeygen()) return {};
   return ctx;
+}
+
+KeyObjectData NamedKeyPairGenTraits::Generate(NamedKeyPairGenConfig* params) {
+  if (const auto* hybrid = params->params.hybrid) {
+    if (IsFipsEnabled()) return {};
+    auto key = hybrid->Generate();
+    if (!key) return {};
+    return KeyObjectData::CreateHybrid(kKeyTypePrivate, std::move(*key));
+  }
+  return KeyPairGenTraits<NamedKeyPairGenTraits>::GenerateKey(Setup(params));
 }
 
 void SecretKeyGenConfig::MemoryInfo(MemoryTracker* tracker) const {

@@ -406,29 +406,19 @@ for (const name of ['ML-DSA-44', 'ML-DSA-65', 'ML-DSA-87']) {
   }
 }
 
-for (const name of ['ML-KEM-512', 'ML-KEM-768', 'ML-KEM-1024']) {
+for (const name of [
+  'ML-KEM-512', 'ML-KEM-768', 'ML-KEM-1024',
+  'MLKEM768-P256', 'MLKEM768-X25519', 'MLKEM1024-P384',
+]) {
   if (name in kSupportedAlgorithms.importKey) {
     tests[name] = simpleAsymmetricVectors(name, mlKemUsages);
     invalid[name] = () => emptyPrivateUsagesInvalid(name);
   }
 }
 
-const unsupportedToCryptoKeyAlgorithms = new Set([
-  'MLKEM768-P256',
-  'MLKEM768-X25519',
-  'MLKEM1024-P384',
-]);
-
 for (const name of Object.keys(kSupportedAlgorithms.importKey)) {
   const vectors = tests[name];
-  if (vectors === undefined) {
-    if (!unsupportedToCryptoKeyAlgorithms.has(name)) {
-      assert.fail(
-        `${name} needs a tests entry or must be listed in ` +
-        'unsupportedToCryptoKeyAlgorithms');
-    }
-    continue;
-  }
+  assert.ok(vectors, `${name} needs a tests entry`);
 
   for (const vector of vectors)
     runVector(vector);

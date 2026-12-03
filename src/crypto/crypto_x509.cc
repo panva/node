@@ -1062,6 +1062,9 @@ void CheckPrivateKey(const FunctionCallbackInfo<Value>& args) {
   KeyObjectHandle* key;
   ASSIGN_OR_RETURN_UNWRAP(&key, args[0]);
   CHECK_EQ(key->Data().GetKeyType(), kKeyTypePrivate);
+  if (key->Data().GetHybridKey() != nullptr) {
+    return args.GetReturnValue().Set(false);
+  }
   switch (cert->view().checkPrivateKey(key->Data().GetAsymmetricKey())) {
     case X509View::CheckKeyResult::MATCH:
       return args.GetReturnValue().Set(true);
@@ -1087,6 +1090,9 @@ void CheckPublicKey(const FunctionCallbackInfo<Value>& args) {
   // A Public Key can be derived from a private key, so we allow both.
   CHECK_NE(key->Data().GetKeyType(), kKeyTypeSecret);
 
+  if (key->Data().GetHybridKey() != nullptr) {
+    return args.GetReturnValue().Set(false);
+  }
   const auto result =
       cert->view().checkPublicKey(key->Data().GetAsymmetricKey());
   if (!result) {

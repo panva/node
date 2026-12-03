@@ -116,6 +116,20 @@ exporting each type.
 * **`'ml-kem-768'`[^openssl35]** — OID `2.16.840.1.101.3.4.4.2`
 * **`'ml-kem-1024'`[^openssl35]** — OID `2.16.840.1.101.3.4.4.3`
 
+**Formats:** `'jwk'`, `'raw-public'`, `'raw-seed'`
+
+* **`'mlkem768-p256'`[^openssl35]**
+* **`'mlkem768-x25519'`[^openssl35]**
+* **`'mlkem1024-p384'`[^openssl35]**
+
+These hybrid KEM key types use the same encodings as the Web Crypto
+`'MLKEM768-P256'`, `'MLKEM768-X25519'`, and `'MLKEM1024-P384'` algorithms.
+The raw public format concatenates the ML-KEM and elliptic curve public keys,
+in that order. The raw private seed is 32 bytes. JWK uses `kty: 'AKP'`, the
+uppercase algorithm name as `alg`, and base64url-encoded `pub` and optional
+`priv` fields containing the raw public key and private seed, respectively.
+Hybrid KEM key types are unavailable in [FIPS mode][].
+
 ### Key formats
 
 Asymmetric keys can be represented in several formats. **The recommended
@@ -2361,6 +2375,9 @@ Returns `true` or `false` depending on whether the keys have exactly the same
 type, value, and parameters. This method is not
 [constant time](https://en.wikipedia.org/wiki/Timing_attack).
 
+For hybrid KEM keys, the comparison includes both component keys and, for
+private keys, the private seed.
+
 ### `keyObject.export([options])`
 
 <!-- YAML
@@ -2459,6 +2476,8 @@ added:
 * Returns: {CryptoKey}
 
 Converts a `KeyObject` instance to a `CryptoKey`.
+For hybrid KEM keys, `algorithm` must identify the Web Crypto algorithm that
+corresponds to the [asymmetric key type][asymmetric key types].
 
 ### `keyObject.type`
 
@@ -4700,6 +4719,9 @@ Supported key types and their KEM algorithms are:
 * `'ml-kem-512'`[^openssl35] ML-KEM
 * `'ml-kem-768'`[^openssl35] ML-KEM
 * `'ml-kem-1024'`[^openssl35] ML-KEM
+* `'mlkem768-p256'`[^openssl35] ML-KEM-768 with P-256
+* `'mlkem768-x25519'`[^openssl35] ML-KEM-768 with X25519
+* `'mlkem1024-p384'`[^openssl35] ML-KEM-1024 with P-384
 
 If `key` is not a [`KeyObject`][], this function behaves as if `key` had been
 passed to [`crypto.createPrivateKey()`][].
@@ -4772,6 +4794,9 @@ Supported key types and their KEM algorithms are:
 * `'ml-kem-512'`[^openssl35] ML-KEM
 * `'ml-kem-768'`[^openssl35] ML-KEM
 * `'ml-kem-1024'`[^openssl35] ML-KEM
+* `'mlkem768-p256'`[^openssl35] ML-KEM-768 with P-256
+* `'mlkem768-x25519'`[^openssl35] ML-KEM-768 with X25519
+* `'mlkem1024-p384'`[^openssl35] ML-KEM-1024 with P-384
 
 If `key` is not a [`KeyObject`][], this function behaves as if `key` had been
 passed to [`crypto.createPublicKey()`][].

@@ -168,8 +168,10 @@ class KeyGenJob final : public CryptoJob<KeyGenTraits> {
     if constexpr (KeyGenTraits::kWebCryptoKeyPair) {
       v8::Local<v8::Value> public_key;
       v8::Local<v8::Value> private_key;
-      if (!NativeCryptoKey::Create(env,
-                                   params->key.addRefWithType(kKeyTypePublic),
+      auto public_data = params->key.ToPublicKey(env);
+      if (!public_data ||
+          !NativeCryptoKey::Create(env,
+                                   public_data,
                                    algorithm,
                                    webcrypto_config_.public_usages_mask,
                                    true)
@@ -252,22 +254,23 @@ struct KeyPairGenTraits final {
   static KeyGenJobStatus DoKeyGen(
       Environment* env,
       AdditionalParameters* params) {
-    ncrypto::EVPKeyCtxPointer ctx = KeyPairAlgorithmTraits::Setup(params);
+    if constexpr (requires { KeyPairAlgorithmTraits::Generate(params); }) {
+      params->key = KeyPairAlgorithmTraits::Generate(params);
+    } else {
+      params->key = GenerateKey(KeyPairAlgorithmTraits::Setup(params));
+    }
+    return params->key ? KeyGenJobStatus::OK : KeyGenJobStatus::FAILED;
+  }
 
-    if (!ctx)
-      return KeyGenJobStatus::FAILED;
+  static KeyObjectData GenerateKey(ncrypto::EVPKeyCtxPointer ctx) {
+    if (!ctx) return {};
 
     // Generate the key
     EVP_PKEY* pkey = nullptr;
-    if (!EVP_PKEY_keygen(ctx.get(), &pkey))
-      return KeyGenJobStatus::FAILED;
+    if (!EVP_PKEY_keygen(ctx.get(), &pkey)) return {};
 
-    auto data = KeyObjectData::CreateAsymmetric(KeyType::kKeyTypePrivate,
-                                                ncrypto::EVPKeyPointer(pkey));
-    if (!data) [[unlikely]]
-      return KeyGenJobStatus::FAILED;
-    params->key = std::move(data);
-    return KeyGenJobStatus::OK;
+    return KeyObjectData::CreateAsymmetric(kKeyTypePrivate,
+                                           ncrypto::EVPKeyPointer(pkey));
   }
 
   static v8::MaybeLocal<v8::Value> EncodeKey(Environment* env,
@@ -354,6 +357,7 @@ struct KeyPairGenConfig final : public MemoryRetainer {
 
 struct NamedKeyPairParams final : public MemoryRetainer {
   const ncrypto::KeyAlgorithm* algorithm = nullptr;
+  const ncrypto::HybridKEM* hybrid = nullptr;
   SET_NO_MEMORY_INFO()
   SET_MEMORY_INFO_NAME(NamedKeyPairParams)
   SET_SELF_SIZE(NamedKeyPairParams)
@@ -366,6 +370,7 @@ struct NamedKeyPairGenTraits final {
   static constexpr const char* JobName = "NamedKeyPairGenJob";
 
   static ncrypto::EVPKeyCtxPointer Setup(NamedKeyPairGenConfig* params);
+  static KeyObjectData Generate(NamedKeyPairGenConfig* params);
 
   static v8::Maybe<void> AdditionalConfig(
       CryptoJobMode mode,

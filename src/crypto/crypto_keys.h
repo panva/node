@@ -47,6 +47,8 @@ class KeyObjectData final : public MemoryRetainer {
 
   static KeyObjectData CreateAsymmetric(KeyType type,
                                         ncrypto::EVPKeyPointer&& pkey);
+  static KeyObjectData CreateHybrid(KeyType type,
+                                    ncrypto::HybridKEM::Key&& key);
 
   KeyObjectData(std::nullptr_t = nullptr);
 
@@ -57,6 +59,8 @@ class KeyObjectData final : public MemoryRetainer {
   // The key material is immutable and can be used concurrently by operations
   // with separate contexts.
   const ncrypto::EVPKeyPointer& GetAsymmetricKey() const;
+  const ncrypto::HybridKEM::Key* GetHybridKey() const;
+  KeyObjectData ToPublicKey(Environment* env) const;
   const char* GetSymmetricKey() const;
   size_t GetSymmetricKeySize() const;
 
@@ -72,12 +76,14 @@ class KeyObjectData final : public MemoryRetainer {
   static KeyObjectData GetPrivateKeyFromJs(
       const v8::FunctionCallbackInfo<v8::Value>& args,
       unsigned int* offset,
-      bool allow_key_object);
+      bool allow_key_object,
+      bool allow_hybrid = false);
 
   static KeyObjectData GetPublicOrPrivateKeyFromJs(
       const v8::FunctionCallbackInfo<v8::Value>& args,
       unsigned int* offset,
-      bool allow_private_key_store = false);
+      bool allow_private_key_store = false,
+      bool allow_hybrid = false);
 
   static v8::Maybe<ncrypto::EVPKeyPointer::PrivateKeyEncodingConfig>
   GetPrivateKeyEncodingFromJs(const v8::FunctionCallbackInfo<v8::Value>& args,
@@ -99,6 +105,7 @@ class KeyObjectData final : public MemoryRetainer {
   }
 
   inline KeyObjectData addRefWithType(KeyType type) const {
+    DCHECK(type == key_type_ || GetHybridKey() == nullptr);
     return KeyObjectData(type, data_);
   }
 
@@ -117,10 +124,15 @@ class KeyObjectData final : public MemoryRetainer {
   struct Data final : public MemoryRetainer {
     const ByteSource symmetric_key;
     const ncrypto::EVPKeyPointer asymmetric_key;
+    const std::unique_ptr<const ncrypto::HybridKEM::Key> hybrid_key;
     explicit Data(ByteSource symmetric_key)
         : symmetric_key(std::move(symmetric_key)) {}
     explicit Data(ncrypto::EVPKeyPointer asymmetric_key)
         : asymmetric_key(std::move(asymmetric_key)) {}
+    explicit Data(ncrypto::HybridKEM::Key&& key)
+        : hybrid_key(
+              std::make_unique<const ncrypto::HybridKEM::Key>(std::move(key))) {
+    }
 
     void MemoryInfo(MemoryTracker* tracker) const override;
     SET_MEMORY_INFO_NAME(KeyObjectData::Data)
@@ -161,6 +173,8 @@ class KeyObjectHandle : public BaseObject {
   static void GetAsymmetricKeyType(
       const v8::FunctionCallbackInfo<v8::Value>& args);
   v8::Local<v8::Value> GetAsymmetricKeyType() const;
+  static void CheckHybridKeyUse(
+      const v8::FunctionCallbackInfo<v8::Value>& args);
 
   static void CheckEcKeyData(const v8::FunctionCallbackInfo<v8::Value>& args);
   bool CheckEcKeyData() const;
@@ -256,15 +270,11 @@ class NativeKeyObject : public BaseObject {
 // NativeCryptoKey is the native base class for the Web Crypto
 // `CryptoKey`. It holds the internal slots - `[[type]]` as an enum,
 // `[[extractable]]`, `[[algorithm]]`, `[[usages]]` as a mask, the
-// primary underlying KeyObjectData. Hybrid KEM CryptoKeys may also store an
-// optional secondary KeyObjectData and optional seed_data, both of which are
-// only used to reconstruct their hybrid key material. The public `type`,
-// `extractable`, `algorithm`, and `usages` accessors on `CryptoKey.prototype`
-// are
-// user-configurable per Web IDL, so internal consumers read these
-// values directly from the C++ side via a single `GetSlots` call
-// which returns all slots at once; JS primes a per-instance cache
-// from that result.
+// underlying KeyObjectData. The public `type`, `extractable`, `algorithm`,
+// and `usages` accessors on `CryptoKey.prototype` are user-configurable per
+// Web IDL, so internal consumers read these values directly from the C++
+// side via a single `GetSlots` call. JS primes a per-instance cache from
+// that result.
 class NativeCryptoKey : public BaseObject {
  public:
   enum InternalFields {
@@ -291,10 +301,8 @@ class NativeCryptoKey : public BaseObject {
   // Used by `GetSlots` to validate its receiver.
   static bool HasInstance(Environment* env, v8::Local<v8::Value> value);
 
-  // Returns [type, extractable, algorithm, usages mask, handle,
-  // secondary handle, seed data] in one call so JS can prime a per-instance
-  // cache on first access. The secondary handle and seed data slots are only
-  // used by Hybrid KEM CryptoKeys.
+  // Returns [type, extractable, algorithm, usages mask, handle] in one call
+  // so JS can prime a per-instance cache on first access.
   static void GetSlots(const v8::FunctionCallbackInfo<v8::Value>& args);
 
   void MemoryInfo(MemoryTracker* tracker) const override;
@@ -304,15 +312,10 @@ class NativeCryptoKey : public BaseObject {
   class CryptoKeyTransferData : public worker::TransferData {
    public:
     CryptoKeyTransferData(const KeyObjectData& data,
-                          const KeyObjectData& secondary_data,
-                          ByteSource&& seed_data,
                           v8::Global<v8::Object>&& algorithm,
                           uint32_t usages_mask,
                           bool extractable)
         : data_(data.addRef()),
-          secondary_data_(secondary_data ? secondary_data.addRef()
-                                         : KeyObjectData()),
-          seed_data_(std::move(seed_data)),
           algorithm_(std::move(algorithm)),
           usages_mask_(usages_mask),
           extractable_(extractable) {}
@@ -332,8 +335,6 @@ class NativeCryptoKey : public BaseObject {
 
    private:
     KeyObjectData data_;
-    KeyObjectData secondary_data_;
-    ByteSource seed_data_;
     v8::Global<v8::Object> algorithm_;
     uint32_t usages_mask_;
     bool extractable_;
@@ -346,28 +347,16 @@ class NativeCryptoKey : public BaseObject {
       v8::ValueDeserializer* deserializer) override;
 
   const KeyObjectData& handle_data() const { return handle_data_; }
-  const KeyObjectData& secondary_handle_data() const {
-    return secondary_handle_data_;
-  }
 
  private:
   NativeCryptoKey(Environment* env,
                   v8::Local<v8::Object> wrap,
-                  const KeyObjectData& handle_data,
-                  const KeyObjectData& secondary_handle_data,
-                  ByteSource&& seed_data)
-      : BaseObject(env, wrap),
-        handle_data_(handle_data.addRef()),
-        secondary_handle_data_(secondary_handle_data
-                                   ? secondary_handle_data.addRef()
-                                   : KeyObjectData()),
-        seed_data_(std::move(seed_data)) {
+                  const KeyObjectData& handle_data)
+      : BaseObject(env, wrap), handle_data_(handle_data.addRef()) {
     MakeWeak();
   }
 
   KeyObjectData handle_data_;
-  KeyObjectData secondary_handle_data_;
-  ByteSource seed_data_;
   uint32_t usages_mask_ = 0;
   bool extractable_ = false;
 };

@@ -125,8 +125,6 @@ declare namespace InternalCryptoBinding {
       algorithm: object | undefined,
       usagesMask: number,
       extractable: boolean,
-      secondaryHandle?: KeyObjectHandle,
-      seedData?: ArrayBuffer | SharedArrayBuffer | ArrayBufferView,
     ): CryptoKey;
   }
   interface CryptoKeyPair {
@@ -621,6 +619,7 @@ declare namespace InternalCryptoBinding {
     exportECPrivateRaw(): Buffer;
     keyDetail(target: KeyDetail): KeyDetail;
     equals(other: KeyObjectHandle): boolean;
+    checkHybridKeyUse(): void;
     getAsymmetricKeyType(): string | undefined;
     getSymmetricKeySize(): number;
     checkEcKeyData(): boolean;
@@ -649,8 +648,6 @@ declare namespace InternalCryptoBinding {
       algorithm: object | undefined,
       usagesMask: number,
       extractable: boolean,
-      secondaryHandle?: KeyObjectHandle,
-      seedData?: ArrayBuffer | SharedArrayBuffer | ArrayBufferView,
     ): CryptoKey;
   }
 
@@ -665,8 +662,6 @@ declare namespace InternalCryptoBinding {
     algorithm: object,
     usagesMask: number,
     handle: KeyObjectHandle,
-    secondaryHandle: KeyObjectHandle | undefined,
-    seedData: Buffer | undefined,
   ];
 
   type CreateNativeKeyObjectClassCallback =

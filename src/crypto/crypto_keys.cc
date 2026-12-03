@@ -26,6 +26,7 @@ using ncrypto::ECKeyPointer;
 using ncrypto::ECPointPointer;
 using ncrypto::EVPKeyCtxPointer;
 using ncrypto::EVPKeyPointer;
+using ncrypto::HybridKEM;
 using ncrypto::KeyAlgorithm;
 using ncrypto::MarkPopErrorOnReturn;
 using v8::Array;
@@ -54,8 +55,25 @@ namespace {
 void IsKeyAlgorithmAvailable(const FunctionCallbackInfo<Value>& args) {
   CHECK(args[0]->IsString());
   const Utf8Value name(args.GetIsolate(), args[0]);
+  if (const auto* hybrid = HybridKEM::FromName(name.ToStringView())) {
+    args.GetReturnValue().Set(!IsFipsEnabled() && hybrid->isAvailable());
+    return;
+  }
   const auto* algorithm = KeyAlgorithm::FromName(*name);
   args.GetReturnValue().Set(algorithm != nullptr && algorithm->isAvailable());
+}
+
+bool CheckHybridKeyAllowed(Environment* env, bool allow_hybrid) {
+  if (!allow_hybrid) {
+    THROW_ERR_CRYPTO_INVALID_KEYTYPE(env);
+    return false;
+  }
+  if (IsFipsEnabled()) {
+    THROW_ERR_CRYPTO_UNSUPPORTED_OPERATION(
+        env, "Hybrid KEMs are unavailable in FIPS mode");
+    return false;
+  }
+  return true;
 }
 
 Maybe<EVPKeyPointer::AsymmetricKeyEncodingConfig> GetKeyFormatAndTypeFromJs(
@@ -185,6 +203,41 @@ KeyObjectData ImportJWKSecretKey(Environment* env, Local<Object> jwk) {
       ByteSource::FromEncodedString(env, key.As<String>()));
 }
 
+static bool ExportJWKRawKeyFields(
+    Environment* env,
+    Local<Object> target,
+    bool is_akp,
+    const char* algorithm,
+    ncrypto::Buffer<const unsigned char> public_key,
+    ncrypto::Buffer<const unsigned char> private_key) {
+  const auto name_field =
+      is_akp ? env->jwk_alg_string() : env->jwk_crv_string();
+  const auto public_field =
+      is_akp ? env->jwk_pub_string() : env->jwk_x_string();
+  const auto private_field =
+      is_akp ? env->jwk_priv_string() : env->jwk_d_string();
+  const auto kty = is_akp ? env->jwk_akp_string() : env->jwk_okp_string();
+  const auto context = env->context();
+  const auto set_key = [&](ncrypto::Buffer<const unsigned char> bytes,
+                           Local<String> field) {
+    Local<Value> encoded;
+    return StringBytes::Encode(env->isolate(),
+                               reinterpret_cast<const char*>(bytes.data),
+                               bytes.len,
+                               BASE64URL)
+               .ToLocal(&encoded) &&
+           target->DefineOwnProperty(context, field, encoded).FromMaybe(false);
+  };
+  return target->DefineOwnProperty(context, env->jwk_kty_string(), kty)
+             .FromMaybe(false) &&
+         target
+             ->DefineOwnProperty(
+                 context, name_field, OneByteString(env->isolate(), algorithm))
+             .FromMaybe(false) &&
+         set_key(public_key, public_field) &&
+         (private_key.data == nullptr || set_key(private_key, private_field));
+}
+
 static bool ExportJWKRawKey(Environment* env,
                             const KeyObjectData& key,
                             Local<Object> target) {
@@ -198,38 +251,86 @@ static bool ExportJWKRawKey(Environment* env,
     return false;
   }
   const auto& data = result.value;
-  const bool is_akp = data.algorithm->isPqc();
-  const auto name_field =
-      is_akp ? env->jwk_alg_string() : env->jwk_crv_string();
-  const auto public_field =
-      is_akp ? env->jwk_pub_string() : env->jwk_x_string();
-  const auto private_field =
-      is_akp ? env->jwk_priv_string() : env->jwk_d_string();
-  const auto kty = is_akp ? env->jwk_akp_string() : env->jwk_okp_string();
-  const auto context = env->context();
-  const auto set_key = [&](const ncrypto::DataPointer& bytes,
-                           Local<String> field) {
-    Local<Value> encoded;
-    return StringBytes::Encode(
-               env->isolate(), bytes.get<const char>(), bytes.size(), BASE64URL)
-               .ToLocal(&encoded) &&
-           target->DefineOwnProperty(context, field, encoded).FromMaybe(false);
-  };
-  return target->DefineOwnProperty(context, env->jwk_kty_string(), kty)
-             .FromMaybe(false) &&
-         target
-             ->DefineOwnProperty(
-                 context,
-                 name_field,
-                 OneByteString(env->isolate(), data.algorithm->name()))
-             .FromMaybe(false) &&
-         set_key(data.public_key, public_field) &&
-         (!data.private_key || set_key(data.private_key, private_field));
+  return ExportJWKRawKeyFields(
+      env,
+      target,
+      data.algorithm->isPqc(),
+      data.algorithm->name(),
+      {data.public_key.get<const unsigned char>(), data.public_key.size()},
+      {data.private_key.get<const unsigned char>(), data.private_key.size()});
+}
+
+static bool ExportJWKHybridKey(Environment* env,
+                               const HybridKEM::Key& key,
+                               Local<Object> target) {
+  if (!CheckHybridKeyAllowed(env, true)) return false;
+  auto public_key = key.RawPublic();
+  if (!public_key) {
+    THROW_ERR_CRYPTO_OPERATION_FAILED(env, "Failed to get raw public key");
+    return false;
+  }
+  return ExportJWKRawKeyFields(
+      env,
+      target,
+      true,
+      key.algorithm->name(),
+      {public_key.get<const unsigned char>(), public_key.size()},
+      {key.seed.get<const unsigned char>(), key.seed.size()});
+}
+
+static MaybeLocal<Value> ExportHybridRawPublic(Environment* env,
+                                               const HybridKEM::Key& key) {
+  if (!CheckHybridKeyAllowed(env, true)) return {};
+  auto raw_public = key.RawPublic();
+  if (!raw_public) {
+    THROW_ERR_CRYPTO_OPERATION_FAILED(env, "Failed to get raw public key");
+    return {};
+  }
+  return Buffer::Copy(env, raw_public.get<const char>(), raw_public.size());
+}
+
+static MaybeLocal<Value> ExportHybridRawSeed(Environment* env,
+                                             const HybridKEM::Key& key) {
+  if (!CheckHybridKeyAllowed(env, true)) return {};
+  CHECK(key.seed);
+  return Buffer::Copy(env, key.seed.get<const char>(), key.seed.size());
+}
+
+static KeyObjectData ImportJWKHybridKey(Environment* env,
+                                        const HybridKEM& algorithm,
+                                        Local<Value> public_value,
+                                        Local<Value> private_value) {
+  auto public_bytes =
+      ByteSource::FromEncodedString(env, public_value.As<String>(), BASE64URL);
+  if (public_bytes.size() == algorithm.publicKeySize()) {
+    if (private_value->IsUndefined()) {
+      if (auto key = algorithm.ImportPublic(public_bytes)) {
+        return KeyObjectData::CreateHybrid(kKeyTypePublic, std::move(*key));
+      }
+    } else {
+      auto seed = ByteSource::FromEncodedString(
+          env, private_value.As<String>(), BASE64URL);
+      if (auto key = algorithm.ImportSeed(seed)) {
+        auto derived_public = key->RawPublic();
+        if (derived_public.size() == public_bytes.size() &&
+            CRYPTO_memcmp(derived_public.get(),
+                          public_bytes.data(),
+                          public_bytes.size()) == 0) {
+          return KeyObjectData::CreateHybrid(kKeyTypePrivate, std::move(*key));
+        }
+      }
+    }
+  }
+  if (!env->isolate()->HasPendingException()) {
+    THROW_ERR_CRYPTO_INVALID_JWK(env, "Invalid JWK AKP key");
+  }
+  return {};
 }
 
 static KeyObjectData ImportJWKRawKey(Environment* env,
                                      Local<Object> jwk,
-                                     bool is_akp) {
+                                     bool is_akp,
+                                     bool allow_hybrid = false) {
   const auto name_field =
       is_akp ? env->jwk_alg_string() : env->jwk_crv_string();
   const auto public_field =
@@ -257,6 +358,21 @@ static KeyObjectData ImportJWKRawKey(Environment* env,
   Utf8Value name(env->isolate(),
                  name_value->IsString() ? name_value.As<String>()
                                         : String::Empty(env->isolate()));
+  if (is_akp) {
+    const auto* hybrid = HybridKEM::FromName(name.ToStringView());
+    if (hybrid != nullptr && name.ToStringView() == hybrid->name()) {
+      if (!CheckHybridKeyAllowed(env, allow_hybrid)) return {};
+      if (!hybrid->isAvailable()) {
+        THROW_ERR_CRYPTO_INVALID_JWK(env, "Unsupported JWK AKP \"alg\"");
+        return {};
+      }
+      if (!valid_material) {
+        THROW_ERR_CRYPTO_INVALID_JWK(env, invalid_key);
+        return {};
+      }
+      return ImportJWKHybridKey(env, *hybrid, public_value, private_value);
+    }
+  }
   const auto* algorithm = KeyAlgorithm::FromName(*name);
   if (algorithm == nullptr ||
       (is_akp ? !algorithm->isPqc() || !algorithm->isAvailable()
@@ -297,6 +413,9 @@ bool ExportJWKAsymmetricKey(Environment* env,
                             const KeyObjectData& key,
                             Local<Object> target,
                             bool handleRsaPss) {
+  if (const auto* hybrid = key.GetHybridKey()) {
+    return ExportJWKHybridKey(env, *hybrid, target);
+  }
   const auto& pkey = key.GetAsymmetricKey();
   const auto* algorithm = pkey.getAlgorithm();
   if (algorithm == &KeyAlgorithm::RSA ||
@@ -332,6 +451,7 @@ bool GetAsymmetricKeyDetail(Environment* env,
     THROW_ERR_CRYPTO_OPERATION_FAILED(env);
     return false;
   }
+  if (key.GetHybridKey() != nullptr) return true;
   const auto& pkey = key.GetAsymmetricKey();
   const auto* algorithm = pkey.getAlgorithm();
   if (algorithm != nullptr && algorithm->isRsa()) {
@@ -405,6 +525,24 @@ bool KeyObjectData::ToEncodedPublicKey(
     const EVPKeyPointer::PublicKeyEncodingConfig& config,
     Local<Value>* out) {
   CHECK(key_type_ != KeyType::kKeyTypeSecret);
+  if (const auto* hybrid = GetHybridKey()) {
+    if (config.output_key_object) {
+      auto public_key = ToPublicKey(env);
+      return public_key &&
+             KeyObjectHandle::Create(env, public_key).ToLocal(out);
+    }
+    if (config.format == EVPKeyPointer::PKFormatType::JWK) {
+      auto public_key = ToPublicKey(env);
+      if (!public_key) return false;
+      *out = Object::New(env->isolate());
+      return ExportJWKInner(env, public_key, *out, false);
+    }
+    if (config.format == EVPKeyPointer::PKFormatType::RAW_PUBLIC) {
+      return ExportHybridRawPublic(env, *hybrid).ToLocal(out);
+    }
+    THROW_ERR_CRYPTO_INCOMPATIBLE_KEY_OPTIONS(env);
+    return false;
+  }
   if (config.output_key_object) {
     // Note that this has the downside of containing sensitive data of the
     // private key.
@@ -465,10 +603,24 @@ bool KeyObjectData::ToEncodedPrivateKey(
                                    addRefWithType(KeyType::kKeyTypePrivate))
         .ToLocal(out);
   } else if (config.format == EVPKeyPointer::PKFormatType::JWK) {
+    if (GetHybridKey() != nullptr && (config.cipher || config.passphrase)) {
+      THROW_ERR_CRYPTO_INCOMPATIBLE_KEY_OPTIONS(
+          env, "JWK does not support encryption");
+      return false;
+    }
     *out = Object::New(env->isolate());
     return ExportJWKInner(
         env, addRefWithType(KeyType::kKeyTypePrivate), *out, false);
-  } else if (config.format == EVPKeyPointer::PKFormatType::RAW_PRIVATE) {
+  }
+
+  if (const auto* hybrid = GetHybridKey()) {
+    if (config.format == EVPKeyPointer::PKFormatType::RAW_SEED) {
+      return ExportHybridRawSeed(env, *hybrid).ToLocal(out);
+    }
+    THROW_ERR_CRYPTO_INCOMPATIBLE_KEY_OPTIONS(env);
+    return false;
+  }
+  if (config.format == EVPKeyPointer::PKFormatType::RAW_PRIVATE) {
     const auto& pkey = GetAsymmetricKey();
     const auto* algorithm = pkey.getAlgorithm();
     if (algorithm == &KeyAlgorithm::EC) {
@@ -680,7 +832,9 @@ static KeyObjectData ImportRawKey(Environment* env,
 
 // Shared helper for importing a JWK asymmetric key.  Extracts kty from the
 // JWK object and dispatches to the appropriate importer.
-static KeyObjectData ImportJWKFromArgs(Environment* env, Local<Object> jwk) {
+static KeyObjectData ImportJWKFromArgs(Environment* env,
+                                       Local<Object> jwk,
+                                       bool allow_hybrid) {
   ClearErrorOnReturn clear_error_on_return;
   Local<Value> kty;
   if (!jwk->Get(env->context(), env->jwk_kty_string()).ToLocal(&kty) ||
@@ -696,7 +850,7 @@ static KeyObjectData ImportJWKFromArgs(Environment* env, Local<Object> jwk) {
   } else if (*kty_string == std::string_view("OKP")) {
     return ImportJWKRawKey(env, jwk, /* is_akp */ false);
   } else if (*kty_string == std::string_view("AKP")) {
-    return ImportJWKRawKey(env, jwk, /* is_akp */ true);
+    return ImportJWKRawKey(env, jwk, /* is_akp */ true, allow_hybrid);
   }
 
   THROW_ERR_CRYPTO_INVALID_JWK(
@@ -709,7 +863,9 @@ static KeyObjectData ImportJWKFromArgs(Environment* env, Local<Object> jwk) {
 //               offset+2: asymmetricKeyType, offset+3: passphrase,
 //               offset+4: namedCurve]
 static KeyObjectData ImportRawKeyFromArgs(
-    const FunctionCallbackInfo<Value>& args, unsigned int offset) {
+    const FunctionCallbackInfo<Value>& args,
+    unsigned int offset,
+    bool allow_hybrid) {
   Environment* env = Environment::GetCurrent(args);
 
   auto format = static_cast<EVPKeyPointer::PKFormatType>(
@@ -726,6 +882,32 @@ static KeyObjectData ImportRawKeyFromArgs(
 
   CHECK(args[offset + 2]->IsString());
   Utf8Value key_type_name(env->isolate(), args[offset + 2]);
+  const auto* hybrid = HybridKEM::FromName(key_type_name.ToStringView());
+  if (hybrid != nullptr &&
+      key_type_name.ToStringView() == hybrid->keyTypeName()) {
+    if (!CheckHybridKeyAllowed(env, allow_hybrid)) return {};
+    if (!hybrid->isAvailable()) {
+      THROW_ERR_INVALID_ARG_VALUE(env, "Unsupported key type");
+      return {};
+    }
+    if (format != EVPKeyPointer::PKFormatType::RAW_PUBLIC &&
+        format != EVPKeyPointer::PKFormatType::RAW_SEED) {
+      THROW_ERR_CRYPTO_INCOMPATIBLE_KEY_OPTIONS(env);
+      return {};
+    }
+    ncrypto::Buffer<const unsigned char> bytes{
+        .data = key_data.data(),
+        .len = key_data.size(),
+    };
+    auto key = type == kKeyTypePublic ? hybrid->ImportPublic(bytes)
+                                      : hybrid->ImportSeed(bytes);
+    if (!key) {
+      THROW_ERR_INVALID_ARG_VALUE(env, "Invalid key data");
+      return {};
+    }
+    return KeyObjectData::CreateHybrid(type, std::move(*key));
+  }
+
   const auto* algorithm = KeyAlgorithm::FromName(*key_type_name);
   // Raw key types require their exact public spelling.
   if (algorithm != nullptr &&
@@ -752,7 +934,8 @@ static KeyObjectData ImportRawKeyFromArgs(
 KeyObjectData KeyObjectData::GetPrivateKeyFromJs(
     const v8::FunctionCallbackInfo<v8::Value>& args,
     unsigned int* offset,
-    bool allow_key_object) {
+    bool allow_key_object,
+    bool allow_hybrid) {
   Environment* env = Environment::GetCurrent(args);
 
   // Store descriptor: data is a { uri, properties } object, format int is
@@ -857,8 +1040,15 @@ KeyObjectData KeyObjectData::GetPrivateKeyFromJs(
     auto format = static_cast<EVPKeyPointer::PKFormatType>(
         args[*offset + 1].As<Int32>()->Value());
     if (format == EVPKeyPointer::PKFormatType::JWK) {
-      auto data = ImportJWKFromArgs(env, args[*offset].As<Object>());
+      auto data =
+          ImportJWKFromArgs(env, args[*offset].As<Object>(), allow_hybrid);
       *offset += 5;
+      if (data.GetHybridKey() != nullptr &&
+          data.GetKeyType() != kKeyTypePrivate) {
+        THROW_ERR_CRYPTO_INVALID_JWK(
+            env, "JWK does not contain private key material");
+        return {};
+      }
       return data;
     }
   }
@@ -870,7 +1060,7 @@ KeyObjectData KeyObjectData::GetPrivateKeyFromJs(
           args[*offset + 1].As<Int32>()->Value());
       if (format == EVPKeyPointer::PKFormatType::RAW_PRIVATE ||
           format == EVPKeyPointer::PKFormatType::RAW_SEED) {
-        auto data = ImportRawKeyFromArgs(args, *offset);
+        auto data = ImportRawKeyFromArgs(args, *offset, allow_hybrid);
         *offset += 5;
         return data;
       }
@@ -901,13 +1091,18 @@ KeyObjectData KeyObjectData::GetPrivateKeyFromJs(
   ASSIGN_OR_RETURN_UNWRAP(&key, args[*offset].As<Object>(), KeyObjectData());
   CHECK_EQ(key->Data().GetKeyType(), kKeyTypePrivate);
   (*offset) += 5;
+  if (!allow_hybrid && key->Data().GetHybridKey() != nullptr) {
+    THROW_ERR_CRYPTO_INVALID_KEYTYPE(env);
+    return {};
+  }
   return key->Data().addRef();
 }
 
 KeyObjectData KeyObjectData::GetPublicOrPrivateKeyFromJs(
     const FunctionCallbackInfo<Value>& args,
     unsigned int* offset,
-    bool allow_private_key_store) {
+    bool allow_private_key_store,
+    bool allow_hybrid) {
   Environment* env = Environment::GetCurrent(args);
 
   // JWK format: data is a JS Object (not buffer), format int is JWK.
@@ -916,7 +1111,8 @@ KeyObjectData KeyObjectData::GetPublicOrPrivateKeyFromJs(
     auto format = static_cast<EVPKeyPointer::PKFormatType>(
         args[*offset + 1].As<Int32>()->Value());
     if (format == EVPKeyPointer::PKFormatType::JWK) {
-      auto data = ImportJWKFromArgs(env, args[*offset].As<Object>());
+      auto data =
+          ImportJWKFromArgs(env, args[*offset].As<Object>(), allow_hybrid);
       *offset += 5;
       return data;
     }
@@ -939,7 +1135,7 @@ KeyObjectData KeyObjectData::GetPublicOrPrivateKeyFromJs(
       if (format == EVPKeyPointer::PKFormatType::RAW_PUBLIC ||
           format == EVPKeyPointer::PKFormatType::RAW_PRIVATE ||
           format == EVPKeyPointer::PKFormatType::RAW_SEED) {
-        auto data = ImportRawKeyFromArgs(args, *offset);
+        auto data = ImportRawKeyFromArgs(args, *offset, allow_hybrid);
         *offset += 5;
         return data;
       }
@@ -1020,6 +1216,10 @@ KeyObjectData KeyObjectData::GetPublicOrPrivateKeyFromJs(
   CHECK_NOT_NULL(key);
   CHECK_NE(key->Data().GetKeyType(), kKeyTypeSecret);
   (*offset) += 5;
+  if (!allow_hybrid && key->Data().GetHybridKey() != nullptr) {
+    THROW_ERR_CRYPTO_INVALID_KEYTYPE(env);
+    return {};
+  }
   return key->Data().addRef();
 }
 
@@ -1056,7 +1256,17 @@ KeyObjectData::KeyObjectData(KeyType type, EVPKeyPointer&& pkey)
     : key_type_(type), data_(std::make_shared<Data>(std::move(pkey))) {}
 
 void KeyObjectData::Data::MemoryInfo(MemoryTracker* tracker) const {
-  if (asymmetric_key) {
+  if (hybrid_key) {
+    const auto key_size = [](const EVPKeyPointer& key) {
+      return kSizeOf_EVP_PKEY + key.rawPublicKeySize() +
+             key.rawPrivateKeySize();
+    };
+    tracker->TrackFieldWithSize("hybrid_key",
+                                sizeof(HybridKEM::Key) +
+                                    hybrid_key->seed.size() +
+                                    key_size(hybrid_key->pq_key) +
+                                    key_size(hybrid_key->traditional_key));
+  } else if (asymmetric_key) {
     tracker->TrackFieldWithSize("key",
                                 kSizeOf_EVP_PKEY +
                                     asymmetric_key.rawPublicKeySize() +
@@ -1080,6 +1290,12 @@ KeyObjectData KeyObjectData::CreateAsymmetric(KeyType key_type,
   return KeyObjectData(key_type, std::move(pkey));
 }
 
+KeyObjectData KeyObjectData::CreateHybrid(KeyType type, HybridKEM::Key&& key) {
+  CHECK_NE(type, kKeyTypeSecret);
+  CHECK_EQ(static_cast<bool>(key.seed), type == kKeyTypePrivate);
+  return KeyObjectData(type, std::make_shared<Data>(std::move(key)));
+}
+
 KeyType KeyObjectData::GetKeyType() const {
   CHECK(data_);
   return key_type_;
@@ -1088,7 +1304,25 @@ KeyType KeyObjectData::GetKeyType() const {
 const EVPKeyPointer& KeyObjectData::GetAsymmetricKey() const {
   CHECK_NE(key_type_, kKeyTypeSecret);
   CHECK(data_);
+  CHECK(!data_->hybrid_key);
   return data_->asymmetric_key;
+}
+
+const HybridKEM::Key* KeyObjectData::GetHybridKey() const {
+  return data_ ? data_->hybrid_key.get() : nullptr;
+}
+
+KeyObjectData KeyObjectData::ToPublicKey(Environment* env) const {
+  const auto* hybrid = GetHybridKey();
+  if (hybrid == nullptr) return addRefWithType(kKeyTypePublic);
+  if (!CheckHybridKeyAllowed(env, true)) return {};
+  if (key_type_ == kKeyTypePublic) return addRef();
+  auto public_key = hybrid->ToPublic();
+  if (!public_key) {
+    THROW_ERR_CRYPTO_OPERATION_FAILED(env, "Failed to get hybrid public key");
+    return {};
+  }
+  return CreateHybrid(kKeyTypePublic, std::move(*public_key));
 }
 
 const char* KeyObjectData::GetSymmetricKey() const {
@@ -1122,6 +1356,7 @@ Local<Function> KeyObjectHandle::Initialize(Environment* env) {
         isolate, templ, "getSymmetricKeySize", GetSymmetricKeySize);
     SetProtoMethodNoSideEffect(
         isolate, templ, "getAsymmetricKeyType", GetAsymmetricKeyType);
+    SetProtoMethod(isolate, templ, "checkHybridKeyUse", CheckHybridKeyUse);
     SetProtoMethodNoSideEffect(
         isolate, templ, "checkEcKeyData", CheckEcKeyData);
     SetProtoMethod(isolate, templ, "export", Export);
@@ -1150,6 +1385,7 @@ void KeyObjectHandle::RegisterExternalReferences(
   registry->Register(GetKeyType);
   registry->Register(GetSymmetricKeySize);
   registry->Register(GetAsymmetricKeyType);
+  registry->Register(CheckHybridKeyUse);
   registry->Register(CheckEcKeyData);
   registry->Register(Export);
   registry->Register(ExportJWK);
@@ -1234,10 +1470,10 @@ void KeyObjectHandle::Init(const FunctionCallbackInfo<Value>& args) {
       if (format == EVPKeyPointer::PKFormatType::RAW_PUBLIC ||
           format == EVPKeyPointer::PKFormatType::RAW_PRIVATE ||
           format == EVPKeyPointer::PKFormatType::RAW_SEED) {
-        auto data = ImportRawKeyFromArgs(args, 1);
+        auto data = ImportRawKeyFromArgs(args, 1, /* allow_hybrid */ true);
         if (!data) return;
         if (type == kKeyTypePublic && data.GetKeyType() == kKeyTypePrivate) {
-          key->data_ = data.addRefWithType(kKeyTypePublic);
+          key->data_ = data.ToPublicKey(env);
         } else {
           key->data_ = std::move(data);
         }
@@ -1245,17 +1481,20 @@ void KeyObjectHandle::Init(const FunctionCallbackInfo<Value>& args) {
       }
       if (format == EVPKeyPointer::PKFormatType::JWK) {
         CHECK(args[1]->IsObject());
-        key->data_ = ImportJWKFromArgs(env, args[1].As<Object>());
-        if (!key->data_) return;
-        if (type == kKeyTypePublic &&
-            key->data_.GetKeyType() == kKeyTypePrivate) {
-          key->data_ = key->data_.addRefWithType(kKeyTypePublic);
+        auto data = ImportJWKFromArgs(
+            env, args[1].As<Object>(), /* allow_hybrid */ true);
+        if (!data) return;
+        if (type == kKeyTypePublic && data.GetKeyType() == kKeyTypePrivate) {
+          key->data_ = data.ToPublicKey(env);
         } else if (type == kKeyTypePrivate &&
-                   key->data_.GetKeyType() == kKeyTypePublic) {
+                   data.GetKeyType() == kKeyTypePublic) {
           THROW_ERR_CRYPTO_INVALID_JWK(
               env, "JWK does not contain private key material");
           return;
+        } else {
+          key->data_ = std::move(data);
         }
+        if (!key->data_) return;
         args.GetReturnValue().Set(key->data_.GetKeyType());
         break;
       }
@@ -1263,12 +1502,19 @@ void KeyObjectHandle::Init(const FunctionCallbackInfo<Value>& args) {
 
     offset = 1;
     if (type == kKeyTypePublic) {
-      auto data = KeyObjectData::GetPublicOrPrivateKeyFromJs(args, &offset);
+      auto data = KeyObjectData::GetPublicOrPrivateKeyFromJs(
+          args,
+          &offset,
+          /* allow_private_key_store */ false,
+          /* allow_hybrid */ true);
       if (!data) return;
-      key->data_ = data.addRefWithType(kKeyTypePublic);
+      key->data_ = data.ToPublicKey(env);
     } else {
       if (auto data =
-              KeyObjectData::GetPrivateKeyFromJs(args, &offset, false)) {
+              KeyObjectData::GetPrivateKeyFromJs(args,
+                                                 &offset,
+                                                 /* allow_key_object */ false,
+                                                 /* allow_hybrid */ true)) {
         key->data_ = std::move(data);
       }
     }
@@ -1297,6 +1543,14 @@ void KeyObjectHandle::Equals(const FunctionCallbackInfo<Value>& args) {
 
   KeyType key_type = key.GetKeyType();
   CHECK_EQ(key_type, key2.GetKeyType());
+
+  const auto* hybrid = key.GetHybridKey();
+  const auto* hybrid2 = key2.GetHybridKey();
+  if (hybrid != nullptr || hybrid2 != nullptr) {
+    args.GetReturnValue().Set(hybrid != nullptr && hybrid2 != nullptr &&
+                              hybrid->Equals(*hybrid2));
+    return;
+  }
 
   bool ret;
   switch (key_type) {
@@ -1353,7 +1607,10 @@ void KeyObjectHandle::GetKeyDetail(const FunctionCallbackInfo<Value>& args) {
 }
 
 Local<Value> KeyObjectHandle::GetAsymmetricKeyType() const {
-  const char* name = data_.GetAsymmetricKey().getKeyTypeName();
+  const auto* hybrid = data_.GetHybridKey();
+  const char* name = hybrid != nullptr
+                         ? hybrid->algorithm->keyTypeName()
+                         : data_.GetAsymmetricKey().getKeyTypeName();
   if (name == nullptr) return Undefined(env()->isolate());
   return OneByteString(
       env()->isolate(), name, -1, NewStringType::kInternalized);
@@ -1367,9 +1624,19 @@ void KeyObjectHandle::GetAsymmetricKeyType(
   args.GetReturnValue().Set(key->GetAsymmetricKeyType());
 }
 
+void KeyObjectHandle::CheckHybridKeyUse(
+    const FunctionCallbackInfo<Value>& args) {
+  KeyObjectHandle* key;
+  ASSIGN_OR_RETURN_UNWRAP(&key, args.This());
+  if (key->Data().GetHybridKey() != nullptr) {
+    CheckHybridKeyAllowed(key->env(), true);
+  }
+}
+
 bool KeyObjectHandle::CheckEcKeyData() const {
   MarkPopErrorOnReturn mark_pop_error_on_return;
 
+  if (data_.GetHybridKey() != nullptr) return false;
   const auto& key = data_.GetAsymmetricKey();
   EVPKeyCtxPointer ctx = key.newCtx();
   CHECK(ctx);
@@ -1444,11 +1711,19 @@ MaybeLocal<Value> KeyObjectHandle::ExportSecretKey() const {
 
 MaybeLocal<Value> KeyObjectHandle::ExportPublicKey(
     const EVPKeyPointer::PublicKeyEncodingConfig& config) const {
+  if (data_.GetHybridKey() != nullptr) {
+    THROW_ERR_CRYPTO_INCOMPATIBLE_KEY_OPTIONS(env());
+    return {};
+  }
   return WritePublicKey(env(), data_.GetAsymmetricKey(), config);
 }
 
 MaybeLocal<Value> KeyObjectHandle::ExportPrivateKey(
     const EVPKeyPointer::PrivateKeyEncodingConfig& config) const {
+  if (data_.GetHybridKey() != nullptr) {
+    THROW_ERR_CRYPTO_INCOMPATIBLE_KEY_OPTIONS(env());
+    return {};
+  }
   return WritePrivateKey(env(), data_.GetAsymmetricKey(), config);
 }
 
@@ -1461,6 +1736,13 @@ void KeyObjectHandle::RawPublicKey(
   const KeyObjectData& data = key->Data();
   CHECK_NE(data.GetKeyType(), kKeyTypeSecret);
 
+  if (const auto* hybrid = data.GetHybridKey()) {
+    Local<Value> result;
+    if (ExportHybridRawPublic(env, *hybrid).ToLocal(&result)) {
+      args.GetReturnValue().Set(result);
+    }
+    return;
+  }
   const auto& pkey = data.GetAsymmetricKey();
 
   const bool is_raw_supported = pkey.supportsRawPublic();
@@ -1488,6 +1770,9 @@ void KeyObjectHandle::RawPrivateKey(
   const KeyObjectData& data = key->Data();
   CHECK_EQ(data.GetKeyType(), kKeyTypePrivate);
 
+  if (data.GetHybridKey() != nullptr) {
+    return THROW_ERR_CRYPTO_INCOMPATIBLE_KEY_OPTIONS(env);
+  }
   const auto& pkey = data.GetAsymmetricKey();
 
   const bool is_raw_supported = pkey.supportsRawPrivate();
@@ -1515,6 +1800,9 @@ void KeyObjectHandle::ExportECPublicRaw(
   const KeyObjectData& data = key->Data();
   CHECK_NE(data.GetKeyType(), kKeyTypeSecret);
 
+  if (data.GetHybridKey() != nullptr) {
+    return THROW_ERR_CRYPTO_INCOMPATIBLE_KEY_OPTIONS(env);
+  }
   const auto& m_pkey = data.GetAsymmetricKey();
   if (!m_pkey.isA(KeyAlgorithm::EC)) {
     return THROW_ERR_CRYPTO_INCOMPATIBLE_KEY_OPTIONS(env);
@@ -1553,6 +1841,9 @@ void KeyObjectHandle::ExportECPrivateRaw(
   const KeyObjectData& data = key->Data();
   CHECK_EQ(data.GetKeyType(), kKeyTypePrivate);
 
+  if (data.GetHybridKey() != nullptr) {
+    return THROW_ERR_CRYPTO_INCOMPATIBLE_KEY_OPTIONS(env);
+  }
   const auto& m_pkey = data.GetAsymmetricKey();
   if (!m_pkey.isA(KeyAlgorithm::EC)) {
     return THROW_ERR_CRYPTO_INCOMPATIBLE_KEY_OPTIONS(env);
@@ -1575,6 +1866,9 @@ void KeyObjectHandle::ExportECPrivatePkcs8(
   ASSIGN_OR_RETURN_UNWRAP(&key, args.This());
   const KeyObjectData& data = key->Data();
   CHECK_EQ(data.GetKeyType(), kKeyTypePrivate);
+  if (data.GetHybridKey() != nullptr) {
+    return THROW_ERR_CRYPTO_INCOMPATIBLE_KEY_OPTIONS(env);
+  }
   auto encoded = ncrypto::Ec::ExportPrivatePkcs8(data.GetAsymmetricKey());
   if (!encoded) {
     return THROW_ERR_CRYPTO_OPERATION_FAILED(env,
@@ -1593,6 +1887,13 @@ void KeyObjectHandle::RawSeed(const v8::FunctionCallbackInfo<v8::Value>& args) {
   const KeyObjectData& data = key->Data();
   CHECK_EQ(data.GetKeyType(), kKeyTypePrivate);
 
+  if (const auto* hybrid = data.GetHybridKey()) {
+    Local<Value> result;
+    if (ExportHybridRawSeed(env, *hybrid).ToLocal(&result)) {
+      args.GetReturnValue().Set(result);
+    }
+    return;
+  }
   const auto& pkey = data.GetAsymmetricKey();
 
   auto raw_data = pkey.rawSeed();
@@ -1850,15 +2151,11 @@ MaybeLocal<Value> NativeCryptoKey::Create(Environment* env,
 
 void NativeCryptoKey::New(const FunctionCallbackInfo<Value>& args) {
   Environment* env = Environment::GetCurrent(args);
-  CHECK_GE(args.Length(), 4);
-  CHECK_LE(args.Length(), 6);
+  CHECK_EQ(args.Length(), 4);
   // args[0] is a KeyObjectHandle; we keep its KeyObjectData directly.
   // args[1] is the algorithm dictionary object.
   // args[2] is the usages mask.
   // args[3] is the extractable boolean.
-  // args[4], when present, is an optional secondary KeyObjectHandle for
-  // Hybrid KEM CryptoKeys.
-  // args[5], when present, is optional seed_data for Hybrid KEM CryptoKeys.
   //
   // args[1] is undefined only when called from
   // CryptoKeyTransferData::Deserialize for a partially-initialized
@@ -1872,24 +2169,7 @@ void NativeCryptoKey::New(const FunctionCallbackInfo<Value>& args) {
   KeyObjectHandle* handle = Unwrap<KeyObjectHandle>(args[0].As<Object>());
   CHECK_NOT_NULL(handle);
 
-  KeyObjectData secondary_data;
-  if (args.Length() >= 5 && !args[4]->IsUndefined()) {
-    CHECK(KeyObjectHandle::HasInstance(env, args[4]));
-    KeyObjectHandle* secondary_handle =
-        Unwrap<KeyObjectHandle>(args[4].As<Object>());
-    CHECK_NOT_NULL(secondary_handle);
-    secondary_data = secondary_handle->Data();
-  }
-
-  ByteSource seed_data;
-  if (args.Length() == 6 && !args[5]->IsUndefined()) {
-    CHECK(IsAnyBufferSource(args[5]));
-    ArrayBufferOrViewContents<char> buf(args[5]);
-    seed_data = buf.ToCopy();
-  }
-
-  auto* native = new NativeCryptoKey(
-      env, args.This(), handle->Data(), secondary_data, std::move(seed_data));
+  auto* native = new NativeCryptoKey(env, args.This(), handle->Data());
 
   if (!args[1]->IsUndefined()) {
     CHECK(args[1]->IsObject());
@@ -1938,10 +2218,8 @@ void NativeCryptoKey::CreateCryptoKeyClass(
 }
 
 // Returns all of the key's internal slot values as a single Array:
-// [type enum, extractable, algorithm, usages mask, handle, secondary handle,
-// seed data]. JS-side helpers call this once per key to prime a per-instance
-// cache, so subsequent reads don't need to cross into C++ at all. The
-// secondary handle and seed data slots are only used by Hybrid KEM CryptoKeys.
+// [type enum, extractable, algorithm, usages mask, handle]. JS-side helpers
+// call this once per key to prime a per-instance cache.
 void NativeCryptoKey::GetSlots(const FunctionCallbackInfo<Value>& args) {
   Environment* env = Environment::GetCurrent(args);
   CHECK_EQ(args.Length(), 1);
@@ -1959,27 +2237,6 @@ void NativeCryptoKey::GetSlots(const FunctionCallbackInfo<Value>& args) {
   }
 
   Isolate* isolate = env->isolate();
-  Local<Value> secondary_handle = Undefined(isolate);
-  if (native->secondary_handle_data_) {
-    Local<Object> secondary_handle_object;
-    if (!KeyObjectHandle::Create(env, native->secondary_handle_data_)
-             .ToLocal(&secondary_handle_object)) {
-      return;
-    }
-    secondary_handle = secondary_handle_object;
-  }
-
-  Local<Value> seed_data = Undefined(isolate);
-  if (native->seed_data_) {
-    Local<Object> buf;
-    if (!Buffer::Copy(
-             env, native->seed_data_.data<char>(), native->seed_data_.size())
-             .ToLocal(&buf)) {
-      return;
-    }
-    seed_data = buf;
-  }
-
   Local<Value> algorithm = obj->GetInternalField(kAlgorithmField).As<Value>();
   CHECK(algorithm->IsObject());
   Local<Value> slots[] = {
@@ -1988,8 +2245,6 @@ void NativeCryptoKey::GetSlots(const FunctionCallbackInfo<Value>& args) {
       algorithm,
       Uint32::NewFromUnsigned(isolate, native->usages_mask_),
       handle,
-      secondary_handle,
-      seed_data,
   };
   args.GetReturnValue().Set(Array::New(isolate, slots, arraysize(slots)));
 }
@@ -2005,12 +2260,8 @@ std::unique_ptr<worker::TransferData> NativeCryptoKey::CloneForMessaging()
   Local<Value> algorithm_v = obj->GetInternalField(kAlgorithmField).As<Value>();
   CHECK(algorithm_v->IsObject());
   v8::Global<Object> algorithm_copy(isolate, algorithm_v.As<Object>());
-  return std::make_unique<CryptoKeyTransferData>(handle_data_,
-                                                 secondary_handle_data_,
-                                                 seed_data_.ToCopy(),
-                                                 std::move(algorithm_copy),
-                                                 usages_mask_,
-                                                 extractable_);
+  return std::make_unique<CryptoKeyTransferData>(
+      handle_data_, std::move(algorithm_copy), usages_mask_, extractable_);
 }
 
 Maybe<void> NativeCryptoKey::FinalizeTransferRead(
@@ -2091,26 +2342,6 @@ BaseObjectPtr<BaseObject> NativeCryptoKey::CryptoKeyTransferData::Deserialize(
   if (!KeyObjectHandle::Create(env, data_).ToLocal(&handle)) return {};
 
   Isolate* isolate = env->isolate();
-  Local<Value> secondary_handle = Undefined(isolate);
-  if (secondary_data_) {
-    Local<Object> secondary_handle_object;
-    if (!KeyObjectHandle::Create(env, secondary_data_)
-             .ToLocal(&secondary_handle_object)) {
-      return {};
-    }
-    secondary_handle = secondary_handle_object;
-  }
-
-  Local<Value> seed_data = Undefined(isolate);
-  if (seed_data_) {
-    Local<Object> buf;
-    if (!Buffer::Copy(env, seed_data_.data<char>(), seed_data_.size())
-             .ToLocal(&buf)) {
-      return {};
-    }
-    seed_data = buf;
-  }
-
   // Make sure internal/crypto/keys has been loaded so that the
   // CryptoKey constructor is registered with the Environment.
   Local<Value> arg = env->internal_crypto_keys_string();
@@ -2129,11 +2360,10 @@ BaseObjectPtr<BaseObject> NativeCryptoKey::CryptoKeyTransferData::Deserialize(
       Undefined(isolate),
       Undefined(isolate),
       Undefined(isolate),
-      secondary_handle,
-      seed_data,
   };
   Local<Value> cryptokey;
-  if (!cryptokey_ctor->NewInstance(context, 6, ctor_args).ToLocal(&cryptokey)) {
+  if (!cryptokey_ctor->NewInstance(context, arraysize(ctor_args), ctor_args)
+           .ToLocal(&cryptokey)) {
     return {};
   }
 
@@ -2143,19 +2373,11 @@ BaseObjectPtr<BaseObject> NativeCryptoKey::CryptoKeyTransferData::Deserialize(
 
 void NativeCryptoKey::MemoryInfo(MemoryTracker* tracker) const {
   tracker->TrackField("handle_data", handle_data_);
-  if (secondary_handle_data_) {
-    tracker->TrackField("secondary_handle_data", secondary_handle_data_);
-  }
-  tracker->TrackFieldWithSize("seed_data", seed_data_.size());
 }
 
 void NativeCryptoKey::CryptoKeyTransferData::MemoryInfo(
     MemoryTracker* tracker) const {
   tracker->TrackField("data", data_);
-  if (secondary_data_) {
-    tracker->TrackField("secondary_data", secondary_data_);
-  }
-  tracker->TrackFieldWithSize("seed_data", seed_data_.size());
   tracker->TrackField("algorithm", algorithm_);
 }
 

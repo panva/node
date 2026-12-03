@@ -11,7 +11,6 @@
 
 namespace node {
 
-using ncrypto::EVPKeyPointer;
 using v8::Array;
 using v8::FunctionCallbackInfo;
 using v8::Local;
@@ -41,23 +40,9 @@ void KEMConfiguration::MemoryInfo(MemoryTracker* tracker) const {
 
 namespace {
 
-bool DoKEMDecapsulate(Environment* env,
-                      const EVPKeyPointer& private_key,
-                      const ByteSource& ciphertext,
-                      ByteSource* out,
-                      CryptoJobMode mode,
-                      CryptoErrorStore* errors) {
-  ncrypto::Buffer<const void> ciphertext_buf{ciphertext.data(),
-                                             ciphertext.size()};
-  auto shared_key = ncrypto::KEM::Decapsulate(private_key, ciphertext_buf);
-  if (!shared_key) {
-    errors->Insert(NodeCryptoError::DECAPSULATION_FAILED);
-    errors->SetNodeErrorCode("ERR_CRYPTO_OPERATION_FAILED");
-    return false;
-  }
-
-  *out = ByteSource::Allocated(shared_key.release());
-  return true;
+void ReportHybridDisabled(CryptoErrorStore* errors) {
+  errors->Insert(NodeCryptoError::HYBRID_KEM_DISABLED);
+  errors->SetNodeErrorCode("ERR_CRYPTO_UNSUPPORTED_OPERATION");
 }
 
 }  // anonymous namespace
@@ -69,8 +54,11 @@ Maybe<void> KEMEncapsulateTraits::AdditionalConfig(
     unsigned int offset,
     KEMConfiguration* params) {
   unsigned int key_offset = offset;
-  auto public_key_data =
-      KeyObjectData::GetPublicOrPrivateKeyFromJs(args, &key_offset);
+  auto public_key_data = KeyObjectData::GetPublicOrPrivateKeyFromJs(
+      args,
+      &key_offset,
+      /* allow_private_key_store */ false,
+      /* allow_hybrid */ true);
   if (!public_key_data) {
     return Nothing<void>();
   }
@@ -115,13 +103,20 @@ KEMEncapsulateJob::KEMEncapsulateJob(Environment* env,
 void KEMEncapsulateJob::DoThreadPoolWork() {
   ncrypto::ClearErrorOnReturn clear_error_on_return;
   AdditionalParams* params = CryptoJob<KEMEncapsulateTraits>::params();
-  auto result = ncrypto::KEM::Encapsulate(params->key.GetAsymmetricKey());
+  const auto* hybrid = params->key.GetHybridKey();
+  CryptoErrorStore* errors = CryptoJob<KEMEncapsulateTraits>::errors();
+  if (hybrid != nullptr && IsFipsEnabled()) {
+    ReportHybridDisabled(errors);
+    return;
+  }
+  auto result = hybrid != nullptr
+                    ? hybrid->Encapsulate()
+                    : ncrypto::KEM::Encapsulate(params->key.GetAsymmetricKey());
   if (result) {
     out_.emplace();
     out_->ciphertext = ByteSource::Allocated(result->ciphertext.release());
     out_->shared_key = ByteSource::Allocated(result->shared_key.release());
   } else {
-    CryptoErrorStore* errors = CryptoJob<KEMEncapsulateTraits>::errors();
     errors->Insert(NodeCryptoError::ENCAPSULATION_FAILED);
     errors->SetNodeErrorCode("ERR_CRYPTO_OPERATION_FAILED");
   }
@@ -196,8 +191,8 @@ Maybe<void> KEMDecapsulateTraits::AdditionalConfig(
   Environment* env = Environment::GetCurrent(args);
 
   unsigned int key_offset = offset;
-  auto private_key_data =
-      KeyObjectData::GetPrivateKeyFromJs(args, &key_offset, true);
+  auto private_key_data = KeyObjectData::GetPrivateKeyFromJs(
+      args, &key_offset, /* allow_key_object */ true, /* allow_hybrid */ true);
   if (!private_key_data) {
     return Nothing<void>();
   }
@@ -209,8 +204,12 @@ Maybe<void> KEMDecapsulateTraits::AdditionalConfig(
     return Nothing<void>();
   }
 
-  params->ciphertext =
-      IsCryptoJobAsync(mode) ? ciphertext.ToCopy() : ciphertext.ToByteSource();
+  // Hybrid decapsulation uses the group ciphertext for both key agreement
+  // and the combiner. Keep those bytes stable even for synchronous calls
+  // with SharedArrayBuffer-backed input.
+  params->ciphertext = IsCryptoJobAsync(mode) || params->key.GetHybridKey()
+                           ? ciphertext.ToCopy()
+                           : ciphertext.ToByteSource();
 
   return v8::JustVoid();
 }
@@ -220,10 +219,26 @@ bool KEMDecapsulateTraits::DeriveBits(Environment* env,
                                       ByteSource* out,
                                       CryptoJobMode mode,
                                       CryptoErrorStore* errors) {
-  const auto& private_key = params.key.GetAsymmetricKey();
+  const auto* hybrid = params.key.GetHybridKey();
+  if (hybrid != nullptr && IsFipsEnabled()) {
+    ReportHybridDisabled(errors);
+    return false;
+  }
 
-  return DoKEMDecapsulate(
-      env, private_key, params.ciphertext, out, mode, errors);
+  ncrypto::Buffer<const void> ciphertext{params.ciphertext.data(),
+                                         params.ciphertext.size()};
+  auto shared_key = hybrid != nullptr
+                        ? hybrid->Decapsulate(ciphertext)
+                        : ncrypto::KEM::Decapsulate(
+                              params.key.GetAsymmetricKey(), ciphertext);
+  if (!shared_key) {
+    errors->Insert(NodeCryptoError::DECAPSULATION_FAILED);
+    errors->SetNodeErrorCode("ERR_CRYPTO_OPERATION_FAILED");
+    return false;
+  }
+
+  *out = ByteSource::Allocated(shared_key.release());
+  return true;
 }
 
 MaybeLocal<Value> KEMDecapsulateTraits::EncodeOutput(

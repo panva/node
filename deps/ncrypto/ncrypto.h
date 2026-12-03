@@ -2294,6 +2294,85 @@ class KEM final {
 #endif
 };
 
+// Concrete hybrid KEMs used by Web Crypto. The descriptors have static
+// lifetime, and the component keys are immutable after construction.
+class HybridKEM final {
+ public:
+  static constexpr size_t kSeedSize = 32;
+
+  struct Key {
+    const HybridKEM* algorithm;
+    EVPKeyPointer pq_key;
+    EVPKeyPointer traditional_key;
+    DataPointer seed;
+
+    std::optional<Key> ToPublic() const;
+    DataPointer RawPublic() const;
+    bool Equals(const Key& other) const;
+    std::optional<KEM::EncapsulateResult> Encapsulate() const;
+    DataPointer Decapsulate(Buffer<const void> ciphertext) const;
+  };
+
+  static const HybridKEM* FromName(std::string_view name);
+  const char* name() const { return name_; }
+  const char* keyTypeName() const { return key_type_name_; }
+  bool isAvailable() const;
+  size_t publicKeySize() const {
+    return pq_public_key_size_ + groupElementSize();
+  }
+
+  std::optional<Key> ImportPublic(Buffer<const unsigned char> data) const;
+  std::optional<Key> ImportSeed(Buffer<const unsigned char> seed) const;
+  std::optional<Key> Generate() const;
+
+ private:
+  constexpr HybridKEM(const char* name,
+                      const char* key_type_name,
+                      std::string_view label,
+                      const KeyAlgorithm& pq_algorithm,
+                      size_t pq_public_key_size,
+                      size_t pq_ciphertext_size,
+                      int curve,
+                      size_t scalar_size,
+                      size_t scalar_candidates)
+      : name_(name),
+        key_type_name_(key_type_name),
+        label_(label),
+        pq_algorithm_(pq_algorithm),
+        pq_public_key_size_(pq_public_key_size),
+        pq_ciphertext_size_(pq_ciphertext_size),
+        curve_(curve),
+        scalar_size_(scalar_size),
+        scalar_candidates_(scalar_candidates) {}
+
+  bool isX25519() const { return curve_ == NID_undef; }
+  size_t groupElementSize() const {
+    return isX25519() ? scalar_size_ : 1 + 2 * scalar_size_;
+  }
+  size_t groupSeedSize() const { return scalar_size_ * scalar_candidates_; }
+  size_t ciphertextSize() const {
+    return pq_ciphertext_size_ + groupElementSize();
+  }
+
+  EVPKeyPointer ImportGroupPublic(Buffer<const unsigned char> data) const;
+  EVPKeyPointer ImportGroupSeed(Buffer<const unsigned char> seed) const;
+  DataPointer ExportGroupPublic(const EVPKeyPointer& key) const;
+  DataPointer Combine(const DataPointer& pq_secret,
+                      const DataPointer& group_secret,
+                      Buffer<const void> group_ciphertext,
+                      const EVPKeyPointer& group_public_key) const;
+
+  const char* name_;
+  const char* key_type_name_;
+  std::string_view label_;
+  const KeyAlgorithm& pq_algorithm_;
+  size_t pq_public_key_size_;
+  size_t pq_ciphertext_size_;
+  int curve_;
+  size_t scalar_size_;
+  size_t scalar_candidates_;
+};
+
 // ============================================================================
 // Version metadata
 #define NCRYPTO_VERSION "0.0.1"

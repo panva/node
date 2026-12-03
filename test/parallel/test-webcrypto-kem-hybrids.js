@@ -12,7 +12,7 @@ if (!hasOpenSSL(3, 5) && !isBoringSSL)
 
 const assert = require('assert');
 const { once } = require('events');
-const { KeyObject } = require('crypto');
+const { KeyObject, createPrivateKey, createPublicKey, decapsulate } = require('crypto');
 const { MessageChannel } = require('worker_threads');
 const { subtle } = globalThis.crypto;
 const { SubtleCrypto } = globalThis;
@@ -364,10 +364,9 @@ async function testGeneratedRoundTrip(vector) {
   assert.deepStrictEqual(privateKey.usages, ['decapsulateKey', 'decapsulateBits']);
 
   for (const key of [publicKey, privateKey]) {
-    assert.throws(() => KeyObject.from(key), {
-      code: 'ERR_INVALID_ARG_VALUE',
-      message: /cannot be represented by a single KeyObject/,
-    });
+    const keyObject = KeyObject.from(key);
+    assert.strictEqual(keyObject.asymmetricKeyType, vector.name.toLowerCase());
+    assert.deepStrictEqual(keyObject.toCryptoKey(algorithm, true, key.usages), key);
   }
 
   const encapsulated = await subtle.encapsulateBits(algorithm, publicKey);
@@ -405,6 +404,14 @@ async function testVectorRoundTrip(vector) {
   assert.strictEqual(publicKey.byteLength, lengths[vector.name].publicKey);
   assert.strictEqual(ciphertext.byteLength, lengths[vector.name].ciphertext);
   assert.strictEqual(sharedSecret.byteLength, 32);
+
+  const nodePrivateKey = createPrivateKey({
+    key: seed,
+    format: 'raw-seed',
+    asymmetricKeyType: vector.name.toLowerCase(),
+  });
+  assert.deepStrictEqual(createPublicKey(nodePrivateKey).export({ format: 'raw-public' }), publicKey);
+  assert.deepStrictEqual(decapsulate(nodePrivateKey, ciphertext), sharedSecret);
 
   const privateKey = await subtle.importKey(
     'raw-seed',

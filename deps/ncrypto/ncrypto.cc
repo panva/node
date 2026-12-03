@@ -9217,4 +9217,276 @@ DataPointer KEM::Decapsulate(const EVPKeyPointer& private_key,
   return shared_key;
 }
 
+namespace {
+
+constexpr size_t kHybridSharedKeySize = 32;
+
+const Digest FetchHybridDigest(const char* name) {
+#if NCRYPTO_USE_BORINGSSL
+  return Digest::FromName(name);
+#else
+  return Digest::Fetch(name);
+#endif
+}
+
+DataPointer Concatenate(const DataPointer& first, const DataPointer& second) {
+  auto out = DataPointer::Alloc(first.size() + second.size());
+  if (!out) return {};
+  memcpy(out.get(), first.get(), first.size());
+  memcpy(out.get<unsigned char>() + first.size(), second.get(), second.size());
+  return out;
+}
+
+}  // namespace
+
+const HybridKEM* HybridKEM::FromName(std::string_view name) {
+  // CG framework instances:
+  // https://www.ietf.org/archive/id/draft-irtf-cfrg-concrete-hybrid-kems-04.html#section-4
+  static constexpr HybridKEM algorithms[] = {
+      {"MLKEM768-P256",
+       "mlkem768-p256",
+       "MLKEM768-P256",
+       KeyAlgorithm::ML_KEM_768,
+       1184,
+       1088,
+       NID_X9_62_prime256v1,
+       32,
+       4},
+      {"MLKEM768-X25519",
+       "mlkem768-x25519",
+       "\\.//^\\",
+       KeyAlgorithm::ML_KEM_768,
+       1184,
+       1088,
+       NID_undef,
+       32,
+       1},
+      {"MLKEM1024-P384",
+       "mlkem1024-p384",
+       "MLKEM1024-P384",
+       KeyAlgorithm::ML_KEM_1024,
+       1568,
+       1568,
+       NID_secp384r1,
+       48,
+       1},
+  };
+  for (const auto& algorithm : algorithms) {
+    if (name == algorithm.name() || name == algorithm.keyTypeName()) {
+      return &algorithm;
+    }
+  }
+  return nullptr;
+}
+
+bool HybridKEM::isAvailable() const {
+  const auto& group_algorithm =
+      isX25519() ? KeyAlgorithm::X25519 : KeyAlgorithm::EC;
+  return pq_algorithm_.isAvailable() && group_algorithm.isAvailable() &&
+         FetchHybridDigest("SHA3-256") && FetchHybridDigest("SHAKE256");
+}
+
+EVPKeyPointer HybridKEM::ImportGroupPublic(
+    Buffer<const unsigned char> data) const {
+  if (data.len != groupElementSize()) return {};
+  if (isX25519()) {
+    return EVPKeyPointer::NewRawPublic(KeyAlgorithm::X25519, data);
+  }
+
+  if (data.data[0] != POINT_CONVERSION_UNCOMPRESSED) return {};
+  auto ec = ECKeyPointer::NewByCurveName(curve_);
+  if (!ec) return {};
+  const auto* group = ec.getGroup();
+  auto point = ECPointPointer::New(group);
+  if (!point || !point.setFromBuffer(data, group) || !ec.setPublicKey(point)) {
+    return {};
+  }
+  auto key = EVPKeyPointer::New();
+  if (!key.set(ec) || !key.newCtx().publicCheck()) return {};
+  return key;
+}
+
+EVPKeyPointer HybridKEM::ImportGroupSeed(
+    Buffer<const unsigned char> seed) const {
+  if (isX25519()) {
+    return EVPKeyPointer::NewRawPrivate(KeyAlgorithm::X25519, seed);
+  }
+
+  auto ec = ECKeyPointer::NewByCurveName(curve_);
+  if (!ec) return {};
+  const auto* group = ec.getGroup();
+  auto order = BignumPointer::New();
+  if (!order || !EC_GROUP_get_order(group, order.get(), nullptr)) return {};
+
+  // RandomScalar uses the first nonzero scalar smaller than the group order.
+  // https://www.ietf.org/archive/id/draft-irtf-cfrg-concrete-hybrid-kems-04.html#section-3.1
+  for (size_t offset = 0; offset < seed.len; offset += scalar_size_) {
+    BignumPointer scalar(seed.data + offset, scalar_size_);
+    if (!scalar) return {};
+    if (scalar.isZero() || BN_cmp(scalar.get(), order.get()) >= 0) continue;
+
+    auto point = ECPointPointer::New(group);
+    if (!point || !point.mul(group, scalar.get()) || !ec.setPublicKey(point) ||
+        !ec.setPrivateKey(scalar)) {
+      return {};
+    }
+    auto key = EVPKeyPointer::New();
+    if (!key.set(ec) || !key.newCtx().privateCheck()) return {};
+    return key;
+  }
+  return {};
+}
+
+DataPointer HybridKEM::ExportGroupPublic(const EVPKeyPointer& key) const {
+  if (isX25519()) return key.rawPublicKey();
+
+  if (auto bytes = Ec::TryExportPublic(key, POINT_CONVERSION_UNCOMPRESSED)) {
+    return bytes;
+  }
+#if NCRYPTO_USE_BORINGSSL
+  const Ec ec(EVP_PKEY_get0_EC_KEY(key.get()));
+#else
+  const Ec ec(key.get());
+#endif
+  if (!ec || ec.getPublicKey() == nullptr) return {};
+  auto out = DataPointer::Alloc(groupElementSize());
+  if (!out || EC_POINT_point2oct(ec.getGroup(),
+                                 ec.getPublicKey(),
+                                 POINT_CONVERSION_UNCOMPRESSED,
+                                 out.get<unsigned char>(),
+                                 out.size(),
+                                 nullptr) != out.size()) {
+    return {};
+  }
+  return out;
+}
+
+std::optional<HybridKEM::Key> HybridKEM::ImportPublic(
+    Buffer<const unsigned char> data) const {
+  if (data.len != publicKeySize()) return std::nullopt;
+  MarkPopErrorOnReturn pop_errors;
+  auto pq_key = EVPKeyPointer::NewRawPublic(pq_algorithm_,
+                                            {data.data, pq_public_key_size_});
+  if (!pq_key) return std::nullopt;
+  auto group_key =
+      ImportGroupPublic({data.data + pq_public_key_size_, groupElementSize()});
+  if (!group_key) return std::nullopt;
+  return Key{this, std::move(pq_key), std::move(group_key), {}};
+}
+
+std::optional<HybridKEM::Key> HybridKEM::ImportSeed(
+    Buffer<const unsigned char> seed) const {
+  if (seed.len != kSeedSize) return std::nullopt;
+  MarkPopErrorOnReturn pop_errors;
+  auto seed_copy = DataPointer::Copy({seed.data, seed.len});
+  if (!seed_copy) return std::nullopt;
+
+  // DeriveKeyPair expands the master seed into ML-KEM and group seeds.
+  // https://www.ietf.org/archive/id/draft-irtf-cfrg-concrete-hybrid-kems-04.html#section-4.1
+  const size_t pq_seed_size = pq_algorithm_.seedSize();
+  const auto digest = FetchHybridDigest("SHAKE256");
+  auto expanded_seed =
+      xofHashDigest(seed_copy, digest, pq_seed_size + groupSeedSize());
+  if (!expanded_seed) return std::nullopt;
+  const auto* expanded = expanded_seed.get<const unsigned char>();
+  auto pq_key =
+      EVPKeyPointer::NewRawSeed(pq_algorithm_, {expanded, pq_seed_size});
+  if (!pq_key) return std::nullopt;
+  auto group_key = ImportGroupSeed({expanded + pq_seed_size, groupSeedSize()});
+  if (!group_key) return std::nullopt;
+  return Key{
+      this, std::move(pq_key), std::move(group_key), std::move(seed_copy)};
+}
+
+std::optional<HybridKEM::Key> HybridKEM::Generate() const {
+  auto seed = DataPointer::Alloc(kSeedSize);
+  if (!seed || !CSPRNG(seed.get(), seed.size())) return std::nullopt;
+  return ImportSeed(seed);
+}
+
+DataPointer HybridKEM::Key::RawPublic() const {
+  MarkPopErrorOnReturn pop_errors;
+  auto pq_public = pq_key.rawPublicKey();
+  auto group_public = algorithm->ExportGroupPublic(traditional_key);
+  if (!pq_public || !group_public) return {};
+  return Concatenate(pq_public, group_public);
+}
+
+std::optional<HybridKEM::Key> HybridKEM::Key::ToPublic() const {
+  auto bytes = RawPublic();
+  if (!bytes) return std::nullopt;
+  return algorithm->ImportPublic(bytes);
+}
+
+bool HybridKEM::Key::Equals(const Key& other) const {
+  MarkPopErrorOnReturn pop_errors;
+  return algorithm == other.algorithm && seed.size() == other.seed.size() &&
+         EVP_PKEY_eq(pq_key.get(), other.pq_key.get()) == 1 &&
+         EVP_PKEY_eq(traditional_key.get(), other.traditional_key.get()) == 1 &&
+         (seed.size() == 0 ||
+          CRYPTO_memcmp(seed.get(), other.seed.get(), seed.size()) == 0);
+}
+
+DataPointer HybridKEM::Combine(const DataPointer& pq_secret,
+                               const DataPointer& group_secret,
+                               Buffer<const void> group_ciphertext,
+                               const EVPKeyPointer& group_public_key) const {
+  // C2PRICombiner(ss_PQ, ss_T, ct_T, ek_T, Label).
+  // https://www.ietf.org/archive/id/draft-irtf-cfrg-hybrid-kems-12.html#section-5.1.3
+  const auto digest = FetchHybridDigest("SHA3-256");
+  auto ctx = EVPMDCtxPointer::New();
+  auto group_public = ExportGroupPublic(group_public_key);
+  if (!digest || !ctx || !group_public || !ctx.digestInit(digest) ||
+      !ctx.digestUpdate(pq_secret) || !ctx.digestUpdate(group_secret) ||
+      !ctx.digestUpdate(group_ciphertext) || !ctx.digestUpdate(group_public) ||
+      !ctx.digestUpdate({label_.data(), label_.size()})) {
+    return {};
+  }
+  return ctx.digestFinal(kHybridSharedKeySize);
+}
+
+std::optional<KEM::EncapsulateResult> HybridKEM::Key::Encapsulate() const {
+  MarkPopErrorOnReturn pop_errors;
+  auto pq_encapsulation = KEM::Encapsulate(pq_key);
+  if (!pq_encapsulation) return std::nullopt;
+
+  auto group_seed = DataPointer::Alloc(algorithm->groupSeedSize());
+  if (!group_seed || !CSPRNG(group_seed.get(), group_seed.size())) {
+    return std::nullopt;
+  }
+  auto ephemeral_key = algorithm->ImportGroupSeed(group_seed);
+  if (!ephemeral_key) return std::nullopt;
+  auto group_ciphertext = algorithm->ExportGroupPublic(ephemeral_key);
+  auto group_secret = DHPointer::stateless(ephemeral_key, traditional_key);
+  if (!group_ciphertext || !group_secret) return std::nullopt;
+
+  auto shared_key = algorithm->Combine(pq_encapsulation->shared_key,
+                                       group_secret,
+                                       group_ciphertext,
+                                       traditional_key);
+  auto ciphertext = Concatenate(pq_encapsulation->ciphertext, group_ciphertext);
+  if (!shared_key || !ciphertext) return std::nullopt;
+  return KEM::EncapsulateResult(std::move(ciphertext), std::move(shared_key));
+}
+
+DataPointer HybridKEM::Key::Decapsulate(Buffer<const void> ciphertext) const {
+  if (!seed || ciphertext.len != algorithm->ciphertextSize()) return {};
+  MarkPopErrorOnReturn pop_errors;
+  const auto* bytes = static_cast<const unsigned char*>(ciphertext.data);
+  const size_t pq_size = algorithm->pq_ciphertext_size_;
+  const Buffer<const unsigned char> group_ciphertext{
+      bytes + pq_size, algorithm->groupElementSize()};
+  auto ephemeral_key = algorithm->ImportGroupPublic(group_ciphertext);
+  if (!ephemeral_key) return {};
+
+  // ML-KEM handles implicit rejection of an invalid post-quantum component.
+  auto pq_secret = KEM::Decapsulate(pq_key, {bytes, pq_size});
+  auto group_secret = DHPointer::stateless(traditional_key, ephemeral_key);
+  if (!pq_secret || !group_secret) return {};
+  return algorithm->Combine(pq_secret,
+                            group_secret,
+                            {group_ciphertext.data, group_ciphertext.len},
+                            traditional_key);
+}
+
 }  // namespace ncrypto
